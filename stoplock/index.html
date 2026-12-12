@@ -95,7 +95,7 @@ button:disabled{opacity:.55;box-shadow:none}
   function publish(room, body) {
     return fetch(RELAY + '/stoplock-' + room.toLowerCase(), {
       method: 'POST',
-      headers: { 'Title': '스톱락' },
+      headers: { 'Title': 'StopLock' },
       body: body
     });
   }
