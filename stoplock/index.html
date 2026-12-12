@@ -99,27 +99,54 @@ button:disabled{opacity:.55;box-shadow:none}
       body: body
     });
   }
+  function parseAck(line, room, key) {
+    if (!line.trim()) { return Promise.resolve(null); }
+    var outer;
+    try { outer = JSON.parse(line); } catch (e) { return Promise.resolve(null); }
+    if (!outer || outer.event !== 'message' || !outer.message) { return Promise.resolve(null); }
+    var inner;
+    try { inner = JSON.parse(outer.message); } catch (e) { return Promise.resolve(null); }
+    if (!inner || inner.a !== 'ack' || normRoom(inner.r) !== room) { return Promise.resolve(null); }
+    return sign(key, 'ack', room, inner.t, inner.n).then(function (expected) {
+      if (expected !== inner.h) { return null; }
+      return inner.ok ? (inner.s === 'already' ? '이미 꺼져 있었어요' : '잠갔습니다 🔒') : '잠그지 못했어요';
+    });
+  }
   function waitAck(room, key, sinceSeconds) {
-    return fetch(RELAY + '/stoplock-' + room.toLowerCase() + '/json?poll=1&since=' + sinceSeconds)
-      .then(function (res) { return res.text(); })
-      .then(function (text) {
-        var lines = text.split('\n');
-        for (var i = 0; i < lines.length; i++) {
-          if (!lines[i].trim()) { continue; }
-          var outer;
-          try { outer = JSON.parse(lines[i]); } catch (e) { continue; }
-          if (!outer || outer.event !== 'message' || !outer.message) { continue; }
-          var inner;
-          try { inner = JSON.parse(outer.message); } catch (e) { continue; }
-          if (!inner || inner.a !== 'ack' || normRoom(inner.r) !== room) { continue; }
-          return sign(key, 'ack', room, inner.t, inner.n).then(function (expected) {
-            if (expected !== inner.h) { return null; }
-            return inner.ok ? (inner.s === 'already' ? '이미 꺼져 있었어요' : '잠갔습니다 🔒') : '잠그지 못했어요';
+    var NL = String.fromCharCode(10);
+    var controller = new AbortController();
+    var timer = setTimeout(function () { controller.abort(); }, 12000);
+    return fetch(RELAY + '/stoplock-' + room.toLowerCase() + '/json?since=' + sinceSeconds,
+        { signal: controller.signal })
+      .then(function (res) {
+        if (!res.body || !res.body.getReader) { return null; }
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        var buffer = '';
+        function step() {
+          return reader.read().then(function (chunk) {
+            if (chunk.done) { return null; }
+            buffer += decoder.decode(chunk.value, { stream: true });
+            var index = buffer.indexOf(NL);
+            var pending = [];
+            while (index >= 0) {
+              var line = buffer.slice(0, index);
+              buffer = buffer.slice(index + 1);
+              pending.push(parseAck(line, room, key));
+              index = buffer.indexOf(NL);
+            }
+            return Promise.all(pending).then(function (results) {
+              for (var i = 0; i < results.length; i++) {
+                if (results[i]) { controller.abort(); return results[i]; }
+              }
+              return step();
+            });
           });
         }
-        return null;
+        return step();
       })
-      .catch(function () { return null; });
+      .catch(function () { return null; })
+      .then(function (value) { clearTimeout(timer); return value; });
   }
   function lock() {
     var room = normRoom(roomInput.value);
