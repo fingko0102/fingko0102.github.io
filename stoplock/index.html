@@ -56,6 +56,7 @@ button:disabled{opacity:.55;box-shadow:none}
   var SEND_ATTEMPTS = 20;
   var SEND_RETRY_DELAY_MS = 150;
   var SEND_BUDGET_MS = 9000;
+  var SEND_ATTEMPT_TIMEOUT_MS = 3000;
   var REMEMBER_KEY = 'stoplock.remember.v1';
   var roomInput = document.getElementById('room');
   var pinInput = document.getElementById('pin');
@@ -158,21 +159,33 @@ button:disabled{opacity:.55;box-shadow:none}
     var attempt = 0;
     function tryOnce() {
       attempt++;
+      var controller = new AbortController();
+      var timer = setTimeout(function () { controller.abort(); }, SEND_ATTEMPT_TIMEOUT_MS);
+      function next(err) {
+        if (attempt >= SEND_ATTEMPTS || Date.now() - started > SEND_BUDGET_MS) {
+          if (err) { throw err; }
+          return null;
+        }
+        if (onRetry) { onRetry(attempt); }
+        return delay(SEND_RETRY_DELAY_MS).then(tryOnce);
+      }
       return fetch(RELAY + '/stoplock-' + room.toLowerCase(), {
         method: 'POST',
         headers: { 'Title': 'StopLock' },
-        body: body
+        body: body,
+        signal: controller.signal
       }).then(function (res) {
+        clearTimeout(timer);
         if (res.ok) { return res; }
         // 429(ntfy 일일 한도)·5xx 는 다른 출구로 다시 시도한다.
         var retryable = res.status === 429 || res.status >= 500;
-        if (!retryable || attempt >= SEND_ATTEMPTS || Date.now() - started > SEND_BUDGET_MS) { return res; }
-        if (onRetry) { onRetry(attempt); }
-        return delay(SEND_RETRY_DELAY_MS).then(tryOnce);
+        if (!retryable) { return res; }
+        var nextPromise = next(null);
+        return nextPromise ? nextPromise : res;
       }, function (err) {
-        if (attempt >= SEND_ATTEMPTS || Date.now() - started > SEND_BUDGET_MS) { throw err; }
-        if (onRetry) { onRetry(attempt); }
-        return delay(SEND_RETRY_DELAY_MS).then(tryOnce);
+        clearTimeout(timer);
+        var nextPromise = next(err);
+        return nextPromise || Promise.reject(err);
       });
     }
     return tryOnce();
