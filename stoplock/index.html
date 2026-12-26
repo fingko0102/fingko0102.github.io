@@ -24,6 +24,8 @@ button:disabled{opacity:.55;box-shadow:none}
 .row{display:flex;gap:10px}
 .row>div{flex:1}
 .pill{display:inline-block;font-size:11px;font-weight:700;color:#f0b64a;background:#2b2314;border-radius:999px;padding:4px 10px;margin-bottom:8px}
+.remember{display:flex;align-items:center;gap:9px;margin:14px 0 0;font-size:13px;font-weight:600;color:#9aa7b8;cursor:pointer;user-select:none}
+.remember input{width:18px;height:18px;margin:0;padding:0;flex:none;accent-color:#4f7fe0;cursor:pointer}
 </style>
 </head>
 <body>
@@ -35,21 +37,77 @@ button:disabled{opacity:.55;box-shadow:none}
   <input id="room" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="16" placeholder="ABCD-EFGH-JKLM" style="font-size:18px;letter-spacing:.08em">
   <label for="pin">비밀번호 (4자리)</label>
   <input id="pin" type="tel" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="0000">
+  <label class="remember" for="remember">
+    <input id="remember" type="checkbox">
+    <span>이 기기에 방 코드·비밀번호 기억</span>
+  </label>
   <button id="lock">🔒 지금 잠그기</button>
   <div id="msg" class="msg"></div>
   <p class="hint">비밀번호는 서버로 보내지 않고 서명을 만드는 데만 씁니다.<br>잠글 폰에서 <b>원격 잠금 대기</b>가 켜져 있어야 합니다.</p>
 </div>
 <script>
 (function () {
-  var RELAY = 'https://ntfy.sh';
+  // ntfy.sh 는 브라우저의 Origin(https://fingko0102.github.io) 헤더가 붙은 요청을 403 으로 막는다.
+  // 그래서 Origin/Referer 를 떼고 전달해 주는 Cloudflare Worker 중계를 거친다.
+  var RELAY = 'https://stoplock-relay.fingko.workers.dev';
   var ITERATIONS = 4096;
+  // 중계가 ntfy.sh 로 보내는 순간 ntfy 쪽 일일 한도(429)에 걸릴 때가 있어,
+  // 새 연결로 몇 번 다시 시도한다(요청마다 Cloudflare 출구가 달라진다).
+  var SEND_ATTEMPTS = 20;
+  var SEND_RETRY_DELAY_MS = 150;
+  var SEND_BUDGET_MS = 9000;
+  var REMEMBER_KEY = 'stoplock.remember.v1';
   var roomInput = document.getElementById('room');
   var pinInput = document.getElementById('pin');
+  var rememberInput = document.getElementById('remember');
   var button = document.getElementById('lock');
   var msg = document.getElementById('msg');
   var params = new URLSearchParams(location.search);
+
+  function readRemembered() {
+    try {
+      var raw = localStorage.getItem(REMEMBER_KEY);
+      if (!raw) { return null; }
+      var saved = JSON.parse(raw);
+      if (saved && typeof saved.room === 'string' && typeof saved.pin === 'string') { return saved; }
+    } catch (e) {}
+    return null;
+  }
+  function writeRemembered(room, pin) {
+    try { localStorage.setItem(REMEMBER_KEY, JSON.stringify({ room: room, pin: pin })); } catch (e) {}
+  }
+  function eraseRemembered() {
+    try { localStorage.removeItem(REMEMBER_KEY); } catch (e) {}
+  }
+  function pinDigits() {
+    return (pinInput.value || '').replace(/[^0-9]/g, '');
+  }
+  function rememberNow() {
+    if (!rememberInput.checked) { return; }
+    var room = normRoom(roomInput.value);
+    var pin = pinDigits();
+    if (room || pin) { writeRemembered(room, pin); } else { eraseRemembered(); }
+  }
+
+  // 먼저 이 기기에 저장해 둔 값을 복원하고, URL 쿼리(?room=&pin=)가 있으면 그쪽을 우선한다.
+  var saved = readRemembered();
+  if (saved) {
+    rememberInput.checked = true;
+    roomInput.value = saved.room;
+    pinInput.value = saved.pin;
+  }
   if (params.get('room')) { roomInput.value = params.get('room'); }
   if (params.get('pin')) { pinInput.value = params.get('pin'); }
+
+  roomInput.addEventListener('input', rememberNow);
+  pinInput.addEventListener('input', rememberNow);
+  rememberInput.addEventListener('change', function () {
+    if (rememberInput.checked) {
+      rememberNow();
+    } else {
+      eraseRemembered();
+    }
+  });
 
   function show(text, kind) {
     msg.textContent = text;
@@ -92,12 +150,32 @@ button:disabled{opacity:.55;box-shadow:none}
       return b64url(new Uint8Array(mac));
     });
   }
-  function publish(room, body) {
-    return fetch(RELAY + '/stoplock-' + room.toLowerCase(), {
-      method: 'POST',
-      headers: { 'Title': 'StopLock' },
-      body: body
-    });
+  function delay(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+  function publish(room, body, onRetry) {
+    var started = Date.now();
+    var attempt = 0;
+    function tryOnce() {
+      attempt++;
+      return fetch(RELAY + '/stoplock-' + room.toLowerCase(), {
+        method: 'POST',
+        headers: { 'Title': 'StopLock' },
+        body: body
+      }).then(function (res) {
+        if (res.ok) { return res; }
+        // 429(ntfy 일일 한도)·5xx 는 다른 출구로 다시 시도한다.
+        var retryable = res.status === 429 || res.status >= 500;
+        if (!retryable || attempt >= SEND_ATTEMPTS || Date.now() - started > SEND_BUDGET_MS) { return res; }
+        if (onRetry) { onRetry(attempt); }
+        return delay(SEND_RETRY_DELAY_MS).then(tryOnce);
+      }, function (err) {
+        if (attempt >= SEND_ATTEMPTS || Date.now() - started > SEND_BUDGET_MS) { throw err; }
+        if (onRetry) { onRetry(attempt); }
+        return delay(SEND_RETRY_DELAY_MS).then(tryOnce);
+      });
+    }
+    return tryOnce();
   }
   function parseAck(line, room, key) {
     if (!line.trim()) { return Promise.resolve(null); }
@@ -115,7 +193,7 @@ button:disabled{opacity:.55;box-shadow:none}
   function waitAck(room, key, sinceSeconds) {
     var NL = String.fromCharCode(10);
     var controller = new AbortController();
-    var timer = setTimeout(function () { controller.abort(); }, 12000);
+    var timer = setTimeout(function () { controller.abort(); }, 14000);
     return fetch(RELAY + '/stoplock-' + room.toLowerCase() + '/json?since=' + sinceSeconds,
         { signal: controller.signal })
       .then(function (res) {
@@ -150,9 +228,10 @@ button:disabled{opacity:.55;box-shadow:none}
   }
   function lock() {
     var room = normRoom(roomInput.value);
-    var pin = (pinInput.value || '').replace(/[^0-9]/g, '');
+    var pin = pinDigits();
     if (room.length !== 12) { show('방 코드 12글자를 정확히 넣어 주세요', 'err'); return; }
     if (pin.length !== 4) { show('비밀번호 4자리를 넣어 주세요', 'err'); return; }
+    if (rememberInput.checked) { writeRemembered(room, pin); } else { eraseRemembered(); }
     button.disabled = true;
     show('잠금 명령을 보내는 중…');
     var time = Math.floor(Date.now() / 1000);
@@ -161,7 +240,9 @@ button:disabled{opacity:.55;box-shadow:none}
     keyOf(room, pin).then(function (key) {
       return sign(key, 'lock', room, time, nonceValue).then(function (signature) {
         var body = JSON.stringify({ v: 1, a: 'lock', r: room, t: time, n: nonceValue, h: signature });
-        return publish(room, body).then(function (res) {
+        return publish(room, body, function (attempt) {
+          show('잠금 명령을 보내는 중… 연결 다시 시도 (' + attempt + ')');
+        }).then(function (res) {
           if (!res.ok) { throw new Error('send'); }
           show('보냈습니다. 잠글 폰이 확인하는 중…');
           return waitAck(room, key, since).then(function (result) {
